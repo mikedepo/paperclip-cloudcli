@@ -730,7 +730,7 @@ async function sentrySetup() {
   const current = git(dir, 'branch', '--show-current').stdout.trim();
   if (current !== branch) die(`The clone ${dir} is on ${current || 'a detached HEAD'}, not ${branch}: switch it to ${branch} (git switch ${branch}), then run this again. The skill goes on ${branch}, which the Runner pulls.`);
   if (['MERGE_HEAD', 'rebase-merge', 'rebase-apply'].some((f) => fs.existsSync(path.join(dir, '.git', f)))) die(`The clone ${dir} is in the middle of a merge or rebase: finish it first.`);
-  git(dir, 'pull', '--ff-only', '--quiet');
+  git(dir, 'pull', '--ff-only', '--quiet', 'origin', branch);
   const skillDir = path.join(dir, SENTRY_SKILL);
   const confFile = path.join(skillDir, 'sentry.json');
   const conf = sentryConf(readJsonFile(confFile));
@@ -790,10 +790,12 @@ async function sentrySetup() {
     if (r.status !== 0) die(`Written, not committed (${gitError(r)}): commit ${paths.join(' and ')} and push, then run this again.`);
     commit = `commit ${git(dir, 'rev-parse', '--short', 'HEAD').stdout.trim()}`;
   }
-  let p = git(dir, 'push', '--quiet');
+  // Named explicitly, so a clone whose branch tracks nothing (or something else) still pushes to the main branch.
+  const pushMain = () => git(dir, 'push', '--quiet', 'origin', `HEAD:refs/heads/${branch}`);
+  let p = pushMain();
   if (p.status !== 0) {
-    const rb = git(dir, 'pull', '--rebase', '--autostash', '--quiet');
-    if (rb.status === 0) p = git(dir, 'push', '--quiet');
+    const rb = git(dir, 'pull', '--rebase', '--autostash', '--quiet', 'origin', branch);
+    if (rb.status === 0) p = pushMain();
     else git(dir, 'rebase', '--abort');
   }
   if (p.status !== 0) die(`The skill is ${commit === 'nothing new to commit' ? 'committed' : `in ${commit}`}, not pushed (${gitError(p)}): push it, then run this again.`);
