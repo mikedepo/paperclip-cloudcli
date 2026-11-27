@@ -8,8 +8,16 @@
 // PAPERCLIP_AUTH_DISABLE_SIGN_UP=true, so nobody can sign up or claim from outside.
 // Never prints the password. Never fails the deploy: on a problem it logs why and lets
 // Paperclip start; fix the variable and redeploy to try again.
+//
+// Also checks the service's memory first. Paperclip needs about 1 GB: with Railway's Free plan
+// (0.5 GB per service) Node runs out of heap seconds after Paperclip starts, it restarts in a loop,
+// and the deploy fails its health check five minutes later with nothing on screen saying why.
+// On a container that small this answers every request on PORT with a page saying what to change
+// instead, and never starts Paperclip; the deploy stays up, and Paperclip starts at the next
+// deploy with enough memory (first admin included).
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 
 const log = (message) => console.log(`[admin-setup] ${message}`);
@@ -17,6 +25,41 @@ const home = process.env.PAPERCLIP_HOME || "/paperclip";
 const marker = path.join(home, ".admin-created");
 const port = 3199;
 const base = `http://127.0.0.1:${port}`;
+
+// Railway's Free plan (0.5 GB) is caught; Trial (1 GB) isn't. Paperclip 2026.1106.0's first start crash-looped
+// at 0.5 GB and passed at 0.75 GB (right at the limit) and 1 GB (2026-11-17).
+const minMemory = 750 * 1000 * 1000;
+function memoryLimit() {
+  try {
+    const raw = fs.readFileSync("/sys/fs/cgroup/memory.max", "utf8").trim();
+    return raw === "max" ? 0 : Number(raw) || 0;
+  } catch {
+    return 0;
+  }
+}
+const memory = memoryLimit();
+if (memory && memory < minMemory) {
+  const gb = (memory / 1e9).toFixed(memory < 1e9 ? 2 : 1).replace(/0$/, "");
+  const page = [
+    "Paperclip needs about 1 GB of memory, and this service has " + gb + " GB, so Paperclip was not started.",
+    "",
+    "Railway's Free plan allows 0.5 GB per service. Move the workspace to the Hobby plan, then redeploy the Paperclip service.",
+    "On Hobby or Pro, raise the service's memory limit instead (Paperclip service, Settings, Resource Limits), then redeploy.",
+    "",
+    fs.existsSync(marker)
+      ? "Your data is kept: Paperclip starts with it again once it has enough memory."
+      : "Nothing is lost: the admin from the deploy form is created at the first start with enough memory.",
+  ].join("\n");
+  log(`This service has ${gb} GB of memory; Paperclip needs about 1 GB (Railway's Free plan allows 0.5 GB per service). Not starting Paperclip: every page says so until you redeploy with more memory, on Hobby or above.`);
+  http
+    .createServer((req, res) => {
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end(page + "\n");
+    })
+    .listen(Number(process.env.PORT) || 3100, "0.0.0.0");
+  process.on("SIGTERM", () => process.exit(0));
+  await new Promise(() => {}); // serves until the container stops; the start command's Paperclip start never runs
+}
 
 if (fs.existsSync(marker)) process.exit(0);
 
@@ -88,7 +131,12 @@ async function main() {
     } catch {}
     await sleep(2000);
   }
-  if (!health) { log("Paperclip didn't answer on 127.0.0.1 within 4 minutes; skipping."); return; }
+  if (!health) {
+    log(exited
+      ? "Paperclip stopped before it answered on 127.0.0.1 (out of memory?); no admin created. Redeploy to try again."
+      : "Paperclip didn't answer on 127.0.0.1 within 4 minutes; skipping.");
+    return;
+  }
   if (health.bootstrapStatus === "ready") {
     log("This instance already has an admin.");
     fs.writeFileSync(marker, new Date().toISOString() + "\n");

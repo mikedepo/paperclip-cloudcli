@@ -6,9 +6,11 @@
 // The same script runs on Paperclip's server for the "Scheduler" agent (assistants connected through Paperclip's MCP
 // server give it the commands), with SCHEDULED_JOBS_CONFIG naming its key; there, CloudCLI's watch records the jobs.
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const USAGE = `node jobs.mjs <command> [options]   (--json for raw output)
   repos                                     the connected repos: a job runs a skill from one of them
@@ -23,6 +25,10 @@ const USAGE = `node jobs.mjs <command> [options]   (--json for raw output)
   restore [--repo <name>] [--yes]           recreate the jobs the repos' .claude/jobs.json list that Paperclip doesn't have (a new server); without --yes, only shows them
   watch                                     run by the server every 5 minutes: no overlap and no backlog on jobs made outside this script, and every job recorded in its repo
   connectors [<service>]                    what exists for an outside service (telegram, slack, email...): Paperclip's apps, the connections set up, plugins; plugins on npm and MCP servers in the MCP registry
+  sentry setup --org <slug> --project <slug[,slug]> [--token-var NAME] [--sentry-url URL] [--repo <name>] [--refresh]
+                                            Sentry alerts that open fix pull requests (sentry.md): the repo's fix-sentry-alert skill, its job, the user's steps
+  sentry check [--repo <name>]              what is set up, then one run of the job, with the verdict (token accepted or refused)
+  sentry test --dsn <DSN> [--environment <env>] [--repo <name>]   sends a labelled test event to Sentry and follows it: the webhook, the run, the comment
 <job> is a job's title (any case) or the start of its ID.
 A job runs on one repo: the one the current folder is in (its git remote), or the one --repo names.
 Every change to a job is recorded in its repo's .claude/jobs.json, committed and pushed.
@@ -37,7 +43,7 @@ for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a.startsWith('--')) {
     const k = a.slice(2);
-    if (['json', 'paused', 'full', 'help', 'yes', 'wait'].includes(k)) opts[k] = true;
+    if (['json', 'paused', 'full', 'help', 'yes', 'wait', 'refresh'].includes(k)) opts[k] = true;
     else opts[k] = argv[++i];
   } else pos.push(a);
 }
@@ -66,7 +72,7 @@ async function api(method, p, body, { allow404 = false, soft = false } = {}) {
   if (!res.ok) die(`${method} ${p} -> ${res.status}: ${(json?.error || json?.message || text).toString().slice(0, 400)}`);
   return json;
 }
-const arr = (j) => (Array.isArray(j) ? j : j?.items || j?.data || j?.runs || []);
+const arr = (j) => (Array.isArray(j) ? j : j?.items || j?.data || j?.runs || j?.secrets || []);
 const out = (data, text) => console.log(opts.json ? JSON.stringify(data, null, 2) : text);
 // Times are shown in the server's time zone (TZ on the deploy form), the default for new jobs too.
 const ZONE = (() => {
@@ -197,7 +203,13 @@ async function findJob(company, ref) {
 }
 
 const schedules = (job) => arr(job.triggers).filter((t) => t.kind === 'schedule' && !t.archived);
-const scheduleText = (job) => schedules(job).map((t) => `${t.cronExpression} ${t.timezone}${t.enabled === false ? ' (off)' : ''}`).join('; ') || 'run by hand only';
+// Webhook triggers are added in Paperclip's dashboard (their secret is shown only there, to the user): another app,
+// such as Sentry, starts the job.
+const webhooks = (job) => arr(job.triggers).filter((t) => t.kind === 'webhook' && !t.archived);
+const scheduleText = (job) => [
+  ...schedules(job).map((t) => `${t.cronExpression} ${t.timezone}${t.enabled === false ? ' (off)' : ''}`),
+  ...(webhooks(job).length ? [`on webhook${webhooks(job).every((t) => t.enabled === false) ? ' (off)' : ''}`] : []),
+].join('; ') || 'run by hand only';
 
 async function setSchedule(job, cron, tz) {
   const t = schedules(job)[0];
@@ -284,9 +296,11 @@ function logText(content) {
   return lines;
 }
 
-async function showLog(job) {
+// A run's task status, summary, agent runs and log (the latest run, the --run'th, or the one runId names); printed
+// unless print is false. Returns what it read and the lines.
+async function showLog(job, { runId, print = true } = {}) {
   const runs = await jobRuns(job, 20);
-  const run = runs[Number(opts.run || 1) - 1];
+  const run = runId ? runs.find((x) => x.id === runId) : runs[Number(opts.run || 1) - 1];
   if (!run) die('This job has no runs yet. Run: run <job>');
   const res = { run };
   const lines = [`Job "${job.title}", run of ${when(run.triggeredAt || run.createdAt)}: ${run.status}${run.failureReason ? ` (${run.failureReason})` : ''}`];
@@ -295,7 +309,8 @@ async function showLog(job) {
     lines.push(`Task ${issue.identifier || issue.id}: ${issue.status}  ${link(`issues/${issue.identifier || issue.id}`)}`);
     const comments = arr(await api('GET', `/api/issues/${issue.id}/comments`));
     const last = comments[comments.length - 1];
-    if (last) lines.push(`Summary: ${String(last.body || '').trim().slice(0, 600)}`);
+    res.summary = String(last?.body || '').trim();
+    if (last) lines.push(`Summary: ${res.summary.slice(0, 600)}`);
     const beats = res.agentRuns = arr(await api('GET', `/api/issues/${issue.id}/runs`));
     for (const b of beats) {
       const u = b.usageJson || {};
@@ -324,7 +339,23 @@ async function showLog(job) {
       : `A new Claude agent stays paused until Paperclip's check of its Claude sign-in passes; the fix: connect Claude on ${SETUP_PAGE} (same login), which gives Paperclip the token and retries the agent (or sign in to Claude on the agent's configuration page in Paperclip and press Retry).`}`);
   }
   if (cfg.publicUrl) lines.push(`Job: ${link(`routines/${job.id}`)}`);
-  out(res, lines.join('\n'));
+  if (print) out(res, lines.join('\n'));
+  return { res, lines };
+}
+
+// Waits until a job's run is finished: its task is done, blocked or cancelled and no agent run on it is still queued
+// or running (Paperclip may start a follow-up run to close a task), or the run never got a task (skipped, failed).
+// True when it finished before `until`.
+async function waitRun(job, runId, until) {
+  while (Date.now() < until) {
+    await new Promise((res) => setTimeout(res, 10000));
+    const run = (await jobRuns(job, 20)).find((x) => x.id === runId);
+    if (!run?.linkedIssueId) { if (run && /skip|coalesc|fail|error|cancel/i.test(run.status || '')) return true; continue; }
+    const task = await api('GET', `/api/issues/${run.linkedIssueId}`);
+    const beats = arr(await api('GET', `/api/issues/${run.linkedIssueId}/runs`));
+    if (['done', 'blocked', 'cancelled'].includes(task.status) && !beats.some((b) => ['queued', 'running'].includes(b.status))) return true;
+  }
+  return false;
 }
 
 // ---- the record: each repo's .claude/jobs.json lists its jobs, committed and pushed at every change ----
@@ -336,7 +367,7 @@ const ABOUT = "Scheduled jobs on this repo, kept by the scheduled-jobs skill (ht
 const git = (dir, ...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8', timeout: 120000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
 const gitError = (r) => String(r.stderr || r.stdout || r.error?.message || '').trim().split('\n').filter(Boolean).pop() || `exit ${r.status}`;
 const sameJob = (e, job) => (!!e.paperclipId && e.paperclipId === job.id) || String(e.title || '').toLowerCase() === job.title.toLowerCase();
-const describe = (e) => `"${e.title}" (${(e.schedules || (e.cron ? [e] : [])).map((s) => `${s.cron} ${s.timezone || ZONE}`).join('; ') || 'run by hand only'}, ${e.status || 'active'}${e.secrets?.length ? `, needs ${e.secrets.join(', ')}` : ''})`;
+const describe = (e) => `"${e.title}" (${[...(e.schedules || (e.cron ? [e] : [])).map((s) => `${s.cron} ${s.timezone || ZONE}`), ...(e.webhook ? ['on webhook'] : [])].join('; ') || 'run by hand only'}, ${e.status || 'active'}${e.secrets?.length ? `, needs ${e.secrets.join(', ')}` : ''})`;
 
 function readRecord(dir) {
   const file = path.join(dir, RECORD);
@@ -389,6 +420,8 @@ async function entryOf(job) {
   const e = { title: job.title, prompt: job.description || '' };
   if (s.length > 1) e.schedules = s;
   else Object.assign(e, s[0] || { cron: null });
+  // Only that it has one: its address and secret are new on every server, and the secret is never ours to keep.
+  if (webhooks(job).length) e.webhook = true;
   e.status = job.status;
   const agent = await agentName(job.assigneeAgentId);
   if (agent && agent.toLowerCase() !== 'runner') e.agent = agent;
@@ -478,6 +511,448 @@ async function newJob(project, { title, prompt, schedules: list = [], status = '
   });
   for (const s of list) await api('POST', `/api/routines/${job.id}/triggers`, { kind: 'schedule', cronExpression: s.cron, timezone: s.timezone || ZONE });
   return api('GET', `/api/routines/${job.id}`);
+}
+
+// ---- Sentry alerts that open fix pull requests (sentry.md says how Claude uses these) ----
+// A Sentry alert calls a webhook trigger on the repo's "Fix Sentry alerts" job; the Runner then runs the repo's
+// fix-sentry-alert skill, written here from sentry-skill.md and sentry-helper.mjs. No secret passes through this
+// script: the user puts the trigger's secret into Sentry and Sentry's token into Paperclip, by hand.
+
+const SENTRY_SKILL = '.claude/skills/fix-sentry-alert';
+const SENTRY_PROMPT = 'Run the fix-sentry-alert skill.';
+const SENTRY_TITLE = 'Fix Sentry alerts';
+const SENTRY_TOKEN_VAR = 'SENTRY_AUTH_TOKEN';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// Where an assistant on the user's computer gets the skill's files (the Scheduler has no clone to write them to).
+const RAW = 'https://raw.githubusercontent.com/mikedepo/paperclip-cloudcli/main/cloudcli/scheduled-jobs';
+// Merged into the repo's .claude/settings.json: the Runner's commits and pull requests carry no Claude attribution.
+const ATTRIBUTION = { commit: '', pr: '', sessionUrl: false };
+const readJsonFile = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+const isSlug = (s) => /^[a-z0-9][a-z0-9_.-]*$/i.test(String(s || ''));
+
+const sentryJob = async (project) => (await projectJobs(project)).find((j) => /\bfix-sentry-alert\b/.test(j.description || '')) || null;
+const defaultBranch = (dir) => git(dir, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD').stdout.trim().replace(/^origin\//, '') || 'main';
+
+// The repo's settings for the helper: from the flags, else its sentry.json.
+function sentryConf(old) {
+  const conf = {
+    about: 'Settings of the fix-sentry-alert skill (sentry.mjs reads them): the Sentry org and project(s) this repo reports to, the API address, and the name of the variable the token comes in, an Organization secret on Paperclip\'s Runner. Written by the scheduled-jobs skill\'s "sentry setup". Never put a token here.',
+    org: String(opts.org ?? old?.org ?? '').trim(),
+    projects: opts.project !== undefined ? String(opts.project).split(/[\s,]+/).filter(Boolean) : [old?.projects || old?.project || []].flat(),
+    tokenVar: String(opts['token-var'] ?? old?.tokenVar ?? SENTRY_TOKEN_VAR).trim(),
+    api: String(opts['sentry-url'] ?? old?.api ?? 'https://sentry.io').trim().replace(/\/+$/, ''),
+  };
+  if (!isSlug(conf.org)) die('Name the Sentry org: --org <slug>, as in its address https://<slug>.sentry.io (Settings, Organization, "Organization Slug").');
+  if (!conf.projects.length || !conf.projects.every(isSlug)) die('Name the Sentry project(s) this repo reports to: --project <slug> (several: a,b), as in Settings, Projects.');
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(conf.tokenVar)) die('--token-var takes a variable name (letters, digits, _), never a token.');
+  if (!/^https:\/\/[^/\s]+$/.test(conf.api)) die('--sentry-url is the Sentry API\'s address without a path: https://sentry.io (also US), https://de.sentry.io (EU), or a self-hosted Sentry\'s.');
+  return conf;
+}
+
+// Sentry's pages, for the user's steps. sentry.io orgs use their own subdomain.
+function sentryLinks(c) {
+  const saas = /^https:\/\/([a-z]{2}\.)?sentry\.io$/.test(c.api);
+  const web = saas ? `https://${c.org}.sentry.io` : `${c.api}/organizations/${c.org}`;
+  const settings = saas ? `${web}/settings` : `${c.api}/settings/${c.org}`;
+  return {
+    newIntegration: `${settings}/developer-settings/new-internal/`,
+    alerts: `${web}/alerts/rules/`,
+    keys: (p) => `${settings}/projects/${p}/keys/`,
+    testIssues: `${web}/issues/?query=${encodeURIComponent('fix_sentry_alert_test:yes')}`,
+  };
+}
+
+// The token's binding on the Runner, read without its value: a company secret at its latest version is right.
+async function tokenState(name) {
+  const agent = await api('GET', `/api/agents/${ctx.agent.id}`);
+  const b = agent?.adapterConfig?.env?.[name];
+  if (b === undefined || b === null) return { ok: false, missing: true, text: `${name} isn't on the Runner yet (step C)` };
+  if (typeof b === 'string' || b.type === 'plain') return { ok: false, text: `${name} is on the Runner as a text value, not an Organization secret: the user deletes that row on the Runner's Harness / Runtime page and adds it again as in step C` };
+  if (b.type === 'user_secret_ref') return { ok: true, text: `${name} comes from a user's own secret "${b.key}"` };
+  if (b.type !== 'secret_ref') return { ok: false, text: `${name} is bound on the Runner in a way this script doesn't know (${b.type}): add it again as in step C` };
+  const secrets = arr(await api('GET', `/api/companies/${company.id}/secrets`, undefined, { soft: true }));
+  const s = secrets.find((x) => x.id === b.secretId);
+  const v = b.version ?? 'latest';
+  if (secrets.length && !s) return { ok: false, text: `${name} is bound to a company secret that no longer exists: add it again as in step C` };
+  if (s?.status && s.status !== 'active') return { ok: false, text: `${name} is bound to the company secret "${s.name}", which is ${s.status}` };
+  if (v !== 'latest') return { ok: false, text: `${name} is bound to version ${v} of the company secret "${s?.name || '?'}": choose "latest" for it on the Runner's Harness / Runtime page, or an "Update value" won't reach the Runner` };
+  return { ok: true, text: `${name} is bound on the Runner to the company secret "${s?.name || '?'}", latest version${s?.latestVersion ? ` (${s.latestVersion})` : ''}` };
+}
+
+// The job's webhook trigger: whether Sentry can start the job, and what Paperclip saw of its last call.
+function hookState(job) {
+  const all = webhooks(job);
+  if (!all.length) return { ok: false, missing: true, text: 'the job has no webhook trigger yet (step A)' };
+  const t = all.find((x) => x.enabled !== false) || all[0];
+  const d = t.lastWebhookDelivery;
+  const last = d?.receivedAt ? `; Paperclip's last call from it: ${when(d.receivedAt)}, ${d.status === 'rejected' ? 'refused (the secret in Sentry\'s "Authorization: Bearer ..." header isn\'t this trigger\'s)' : d.test ? 'received as a setup test' : 'received'}` : '; no call received yet';
+  const url = t.signingMode === 'none' ? '' : t.webhookUrl || (cfg.publicUrl && t.publicId ? `${cfg.publicUrl}/api/routine-triggers/public/${t.publicId}/fire` : '');
+  const base = { trigger: t, delivery: d, url };
+  if (t.signingMode && !['app_webhook', 'bearer'].includes(t.signingMode)) return { ...base, ok: false, text: `the webhook trigger expects ${t.signingMode} signatures, which Sentry's integration doesn't send: delete it and add it again as "Another app or script" (step A)` };
+  if (t.enabled === false) return { ...base, ok: false, text: `the webhook trigger is off: turn it on on the job's page${last}` };
+  if (t.setupPending) return { ...base, ok: false, pending: true, text: `the webhook trigger is still in setup: Paperclip only records its calls as tests until the user presses "Finish setup" on it (end of step B)${last}` };
+  return { ...base, ok: true, text: `the webhook trigger is on${url ? ` (${url})` : ''}${last}` };
+}
+
+// What may break: a push to the main branch that deploys (setup and every job change commit to .claude/ there).
+function deployHints(dir) {
+  const files = git(dir, 'ls-files').stdout.split('\n').filter(Boolean);
+  const read = (f) => { try { return fs.readFileSync(path.join(dir, f), 'utf8'); } catch { return ''; } };
+  const hints = [];
+  for (const f of files.filter((x) => /^(railway\.(json|toml)|\.railway\/[^/]+\.(ts|js|json))$/.test(x))) {
+    hints.push(`${f}: ${/watchPatterns/.test(read(f)) ? 'has Railway watch patterns; check that they leave out .claude/**' : 'no Railway watch patterns, so every push redeploys; add watchPatterns that leave out .claude/**'}`);
+  }
+  if (files.includes('vercel.json')) hints.push('vercel.json: Vercel builds every push unless its "Ignored Build Step" skips changes only under .claude/');
+  if (files.includes('netlify.toml')) hints.push(`netlify.toml: ${/\bignore\s*=/.test(read('netlify.toml')) ? 'has a build ignore rule; check it skips .claude/' : 'Netlify builds every push; add [build] ignore for changes only under .claude/'}`);
+  if (files.includes('render.yaml')) hints.push('render.yaml: Render deploys every push unless a buildFilter leaves out .claude/**');
+  for (const f of files.filter((x) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(x))) {
+    const t = read(f);
+    if (/\bpush\s*:/.test(t) && /deploy|railway|vercel|netlify|fly|render|heroku|release|publish/i.test(t) && !/paths(-ignore)?\s*:/.test(t)) hints.push(`${f}: runs on push with no path filter; if it deploys, add paths-ignore: ['.claude/**']`);
+  }
+  return hints;
+}
+
+// Variables the Runner's machine sets that the repo's code or tests read: Paperclip's own, and the Runner's.
+function envHints(dir, extra) {
+  const names = [...new Set(['DATABASE_URL', 'PORT', 'NODE_ENV', 'TZ', ...extra])].filter((n) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(n));
+  const r = git(dir, 'grep', '-I', '-n', '-o', '-w', '-E', names.join('|'), '--', '.', ':!*.md', ':!.claude/**', ':!*.lock', ':!package-lock.json');
+  const by = new Map();
+  for (const l of String(r.stdout || '').split('\n').filter(Boolean)) {
+    const m = l.match(/^(.*?):\d+:(\w+)$/);
+    if (m) by.set(m[2], new Set([...(by.get(m[2]) || []), m[1]]));
+  }
+  return [...by].map(([n, fl]) => `${n} (${[...fl].slice(0, 3).join(', ')}${fl.size > 3 ? `, ${fl.size - 3} more` : ''})`);
+}
+
+// Hints for filling in "This repo": the commands the repo declares, and the files a fix should read first.
+function repoHints(dir) {
+  const has = (f) => fs.existsSync(path.join(dir, f));
+  const hints = [];
+  const pkg = readJsonFile(path.join(dir, 'package.json'));
+  if (pkg) {
+    const pm = has('pnpm-lock.yaml') ? 'pnpm install --frozen-lockfile' : has('yarn.lock') ? 'yarn install --frozen-lockfile' : has('bun.lockb') || has('bun.lock') ? 'bun install' : has('package-lock.json') ? 'npm ci' : 'npm install';
+    const scripts = Object.keys(pkg.scripts || {}).filter((s) => /^(build|test|typecheck|lint|check)(:|$)/.test(s));
+    hints.push(`package.json: install with \`${pm}\`; scripts ${scripts.length ? scripts.map((s) => `"${s}"`).join(', ') : 'none for build or test'}`);
+  }
+  for (const [f, what] of [['pyproject.toml', 'Python (pytest?)'], ['requirements.txt', 'Python'], ['go.mod', 'Go (`go test ./...`)'], ['Cargo.toml', 'Rust (`cargo test`)'], ['Gemfile', 'Ruby'], ['composer.json', 'PHP'], ['Makefile', 'make targets']]) {
+    if (has(f)) hints.push(`${f}: ${what}`);
+  }
+  const ci = fs.existsSync(path.join(dir, '.github', 'workflows')) ? fs.readdirSync(path.join(dir, '.github', 'workflows')).filter((f) => /\.ya?ml$/.test(f)) : [];
+  if (ci.length) hints.push(`CI: .github/workflows/${ci.join(', ')} (the commands CI runs)`);
+  const docs = ['CLAUDE.md', 'AGENTS.md', 'CONTRIBUTING.md', 'HANDOFF.md', 'docs/'].filter(has);
+  if (docs.length) hints.push(`Conventions: ${docs.join(', ')}`);
+  return hints;
+}
+
+// The user's part, as steps with links. Done steps say so.
+function sentrySteps({ conf, job, hook, tok, repo, tokenShared, remote }) {
+  const L = sentryLinks(conf);
+  const runtime = link('') ? ` (${link(`agents/${ctx.agent.id}/runtime`)})` : '';
+  const ask = remote ? 'give the Scheduler' : 'Claude runs';
+  const lines = ["What only the user does. Paste no secret in a chat: the trigger's secret goes from Paperclip into Sentry, Sentry's token from Sentry into Paperclip."];
+  lines.push(`A. Paperclip${hook.ok || hook.pending ? ' (done)' : ''}: on the job's page${link('') ? ` ${link(`routines/${job.id}`)}` : ''}, add a trigger: "When another app sends a webhook", then "Another app or script". Paperclip shows its Webhook URL and its secret key only now: keep the page open for step B, and don't press "Check connection" yet.`);
+  lines.push(`B. Sentry${hook.ok ? ' (done, if Sentry\'s side was saved)' : ''}: ${L.newIntegration} (Settings, Developer Settings, Custom Integrations, Create New Integration, Internal Integration). One integration per repo, since its webhook starts this repo's job:`);
+  lines.push(`   - Name: "Paperclip ${repo.split('/').pop()}".`);
+  lines.push('   - Webhook URL: the trigger\'s Webhook URL from step A.');
+  lines.push('   - Webhook Headers: one line, Authorization: Bearer <the secret key from step A>.');
+  lines.push('   - Alert Action: on.');
+  lines.push('   - Permissions: Project: Read, Issue & Event: Read & Write; the rest stays No Access.');
+  lines.push('   - Webhooks: leave every box unchecked (Issues, Errors, Comments...). A Comments subscription would make the job\'s own comments start new runs.');
+  lines.push('   - Save Changes. Then, back on Paperclip\'s page, press "Finish setup" on the trigger.');
+  if (tok.ok && tokenShared) lines.push(`C. The token (done): ${tok.text}, and it serves every repo of the Sentry org "${conf.org}" (${tokenShared}). Skip this step.`);
+  else {
+    lines.push(`C. The token${tok.ok ? ` (${tok.text}: skip this step if it is a token of the Sentry org "${conf.org}"; for another org, run setup again with --token-var ${SENTRY_TOKEN_VAR}_${conf.org.toUpperCase().replace(/[^A-Z0-9]/g, '_')})` : ''}: on the integration's page in Sentry, the Tokens section, not Credentials (its Client ID and Client Secret don't work). Copy the token; if it is masked, press New Token and copy it at once.`);
+    lines.push(`   In Paperclip, the Runner's Harness / Runtime page${runtime}: Environment variables, Add variable, name ${conf.tokenVar}, "Organization secret", "Create new secret...", paste the token, keep the version "latest", Save changes. Not "Text value". Every job on this server can read it, which is why it's the integration's narrow token.`);
+  }
+  lines.push(`D. Sentry alerts: ${L.alerts}: open the alert rule of ${conf.projects.length > 1 ? `each of ${conf.projects.join(', ')}` : `the project ${conf.projects[0]}`} (by default "Send a notification for high priority issues"), Edit Rule, add an action that notifies the integration from step B (listed by its name), keep the email action, Save Rule.`);
+  lines.push(`E. Then ${ask} \`sentry check${remote ? ` --repo ${repo}` : ''}\` (one run of the job: about 7 s and $0.06 when there is nothing to fix), then \`sentry test${remote ? ` --repo ${repo}` : ''} --dsn <DSN>\`. The DSN is on ${L.keys(conf.projects[0])}, Client Keys (DSN): a public key that only lets an app send events, so it may be pasted.`);
+  return lines;
+}
+
+// The repo's other uses of the same token name: one token serves one Sentry org.
+function tokenUsers(conf, except) {
+  const users = [];
+  let added = [];
+  try { added = JSON.parse(fs.readFileSync(SETUP, 'utf8')).repos || []; } catch {}
+  for (const d of new Set([...added.map((r) => r.dir)].filter(Boolean))) {
+    if (path.resolve(d) === path.resolve(except)) continue;
+    const c = readJsonFile(path.join(d, SENTRY_SKILL, 'sentry.json'));
+    if (c && (c.tokenVar || SENTRY_TOKEN_VAR) === conf.tokenVar) users.push({ dir: d, org: c.org });
+  }
+  return users;
+}
+
+async function sentrySetup() {
+  const project = await projectFor(company);
+  const repo = repoOf(project);
+  let job = await sentryJob(project);
+  let created = false;
+  const makeJob = async () => {
+    if (job) return;
+    const taken = arr(await api('GET', `/api/companies/${company.id}/routines`)).some((j) => j.status !== 'archived' && j.title.toLowerCase() === SENTRY_TITLE.toLowerCase());
+    job = await newJob(project, { title: taken ? `${SENTRY_TITLE} (${repo.split('/').pop()})` : SENTRY_TITLE, prompt: SENTRY_PROMPT });
+    created = true;
+  };
+
+  if (cfg.recordedBy) {
+    // On Paperclip's server, for an assistant on the user's computer: no clone here, so it writes the files.
+    const conf = sentryConf(null);
+    await makeJob();
+    const hook = hookState(job);
+    const tok = await tokenState(conf.tokenVar);
+    const skill = `${SENTRY_SKILL}/SKILL.md`;
+    const json = JSON.stringify(conf, null, 2);
+    const entry = JSON.stringify({ title: job.title, prompt: SENTRY_PROMPT, cron: null, status: 'active', secrets: [conf.tokenVar] });
+    out({ job, conf, hook, token: tok }, [
+      `Job "${job.title}" on ${repo}: ${created ? 'created' : 'already there'}, started only by Sentry's webhook. ${link(`routines/${job.id}`)}`,
+      '',
+      "The repo's part, done by the assistant in the repo's clone on the user's computer (this server has none to write to), on its default branch, pulled:",
+      `1. mkdir -p ${SENTRY_SKILL}, then: curl -fsSL ${RAW}/sentry-skill.md -o ${skill} && curl -fsSL ${RAW}/sentry-helper.mjs -o ${SENTRY_SKILL}/sentry.mjs`,
+      `2. In ${skill}, replace every {{BRANCH}} with the default branch's name. Fill in its "This repo" section from the repo (the commands, the variables the tests read that the Runner's machine also sets: DATABASE_URL, PORT, NODE_ENV, TZ, RAILWAY_*, PAPERCLIP_*; what a push deploys; the files to read first; this repo's own error cases), and delete every "FILL IN".`,
+      `3. Write ${SENTRY_SKILL}/sentry.json:`,
+      json,
+      `4. Merge into .claude/settings.json, keeping what is there: {"attribution": ${JSON.stringify(ATTRIBUTION)}} (no Claude attribution in the Runner's commits and pull requests).`,
+      `5. In .claude/jobs.json, add "secrets": ["${conf.tokenVar}"] to the "${job.title}" entry; if it has no such entry yet (the server records the job within 5 minutes), add this one to "jobs": ${entry}`,
+      '6. Commit these files alone and push them to the default branch. If a push there deploys the repo, keep .claude/** out of what triggers a deploy first: every job change commits there.',
+      '',
+      'Server checks now:',
+      `- Webhook: ${hook.text}.`,
+      `- Token: ${tok.text}.`,
+      '',
+      ...sentrySteps({ conf, job, hook, tok, repo, remote: true }),
+    ].join('\n'));
+    return;
+  }
+
+  const dir = cloneOf(project);
+  if (!dir) die(`${repo} has no clone on this server; add it on step 3 of ${SETUP_PAGE}, then run this again.`);
+  const branch = defaultBranch(dir);
+  const current = git(dir, 'branch', '--show-current').stdout.trim();
+  if (current !== branch) die(`The clone ${dir} is on ${current || 'a detached HEAD'}, not ${branch}: switch it to ${branch} (git switch ${branch}), then run this again. The skill goes on ${branch}, which the Runner pulls.`);
+  if (['MERGE_HEAD', 'rebase-merge', 'rebase-apply'].some((f) => fs.existsSync(path.join(dir, '.git', f)))) die(`The clone ${dir} is in the middle of a merge or rebase: finish it first.`);
+  git(dir, 'pull', '--ff-only', '--quiet');
+  const skillDir = path.join(dir, SENTRY_SKILL);
+  const confFile = path.join(skillDir, 'sentry.json');
+  const conf = sentryConf(readJsonFile(confFile));
+  const others = tokenUsers(conf, dir);
+  const clash = others.find((u) => u.org && u.org !== conf.org);
+  if (clash) die(`${conf.tokenVar} already carries the token of the Sentry org "${clash.org}" (${clash.dir}), and one token serves one org. Run this again with --token-var ${SENTRY_TOKEN_VAR}_${conf.org.toUpperCase().replace(/[^A-Z0-9]/g, '_')}.`);
+
+  // The files: the generic skill and helper, written once (--refresh: the newer generic parts, "This repo" kept).
+  const wrote = [];
+  fs.mkdirSync(skillDir, { recursive: true });
+  const write = (f, text, why) => { if (!fs.existsSync(f) || fs.readFileSync(f, 'utf8') !== text) { fs.writeFileSync(f, text); wrote.push(`${path.relative(dir, f).replace(/\\/g, '/')} (${why})`); } };
+  write(confFile, JSON.stringify(conf, null, 2) + '\n', 'settings');
+  const skillFile = path.join(skillDir, 'SKILL.md');
+  const generic = fs.readFileSync(path.join(HERE, 'sentry-skill.md'), 'utf8').replaceAll('{{BRANCH}}', branch);
+  const CUT = '\n## This repo\n';
+  if (!fs.existsSync(skillFile)) write(skillFile, generic, 'the skill');
+  else if (opts.refresh) {
+    const mine = fs.readFileSync(skillFile, 'utf8');
+    write(skillFile, mine.includes(CUT) ? generic.slice(0, generic.indexOf(CUT)) + mine.slice(mine.indexOf(CUT)) : generic, 'the skill, generic part refreshed');
+  }
+  const helperFile = path.join(skillDir, 'sentry.mjs');
+  if (!fs.existsSync(helperFile) || opts.refresh) write(helperFile, fs.readFileSync(path.join(HERE, 'sentry-helper.mjs'), 'utf8'), 'the Sentry helper');
+  const agent = await api('GET', `/api/agents/${ctx.agent.id}`);
+  const runnerVars = Object.keys(agent?.adapterConfig?.env || {});
+  const deploy = deployHints(dir);
+  const deployLine = `Every job change, and this setup, commits to .claude/ on ${branch} and pushes.${deploy.length ? ` Found: ${deploy.join('; ')}.` : ''} If a push to ${branch} deploys this repo, keep .claude/** out of what triggers a deploy.`;
+
+  const todo = fs.readFileSync(skillFile, 'utf8').split('\n').filter((l) => /FILL IN/.test(l)).length;
+  if (todo) {
+    const env = envHints(dir, runnerVars);
+    out({ wrote, todo }, [
+      `${wrote.length ? `Written in ${repo}: ${wrote.join(', ')}.` : `${repo} has the skill already.`} Nothing committed yet.`,
+      `Next: fill in "This repo" at the end of ${SENTRY_SKILL}/SKILL.md from the repo (${todo} "FILL IN" line${todo > 1 ? 's' : ''}): short, exact, and delete every "FILL IN". Then run the same command again: it commits, pushes and creates the job.`,
+      'What the repo shows:',
+      ...repoHints(dir).map((h) => `- ${h}`),
+      `- Test environment: the Runner runs the tests with Paperclip's environment (its own DATABASE_URL, PORT, NODE_ENV, TZ, RAILWAY_*, PAPERCLIP_*) and its own variables (${runnerVars.join(', ') || 'none'}). ${env.length ? `This repo reads: ${env.join('; ')}. Say how the tests avoid them (env -u NAME before the test command, or tests that clear the variables their config reads).` : 'The repo reads none of those by name; check its config loader.'}`,
+      `- Deploy on push: ${deployLine}`,
+    ].join('\n'));
+    return;
+  }
+
+  // The repo's settings: no Claude attribution in the Runner's commits and pull requests (theirs kept if set).
+  const settingsFile = path.join(dir, '.claude', 'settings.json');
+  const settings = fs.existsSync(settingsFile) ? readJsonFile(settingsFile) : {};
+  if (!settings) die(`${settingsFile} isn't valid JSON: fix it, then run this again.`);
+  const merged = { ...settings, attribution: { ...ATTRIBUTION, ...(settings.attribution || {}) } };
+  write(settingsFile, JSON.stringify(merged, null, 2) + '\n', 'no Claude attribution');
+
+  // Commit and push the skill and the settings alone.
+  const paths = [SENTRY_SKILL, '.claude/settings.json'];
+  let commit = 'nothing new to commit';
+  let r = git(dir, 'add', '--force', '--', ...paths);
+  if (r.status !== 0) die(`git add failed in ${dir}: ${gitError(r)}`);
+  const staged = git(dir, 'diff', '--cached', '--quiet', '--', ...paths).status !== 0;
+  if (staged) {
+    r = git(dir, 'commit', '--quiet', '-m', `fix-sentry-alert: Sentry alerts on ${conf.projects.join(', ')} (org ${conf.org}) open fix pull requests; no Claude attribution in the Runner's commits and PRs`, '--', ...paths);
+    if (r.status !== 0) die(`Written, not committed (${gitError(r)}): commit ${paths.join(' and ')} and push, then run this again.`);
+    commit = `commit ${git(dir, 'rev-parse', '--short', 'HEAD').stdout.trim()}`;
+  }
+  let p = git(dir, 'push', '--quiet');
+  if (p.status !== 0) {
+    const rb = git(dir, 'pull', '--rebase', '--autostash', '--quiet');
+    if (rb.status === 0) p = git(dir, 'push', '--quiet');
+    else git(dir, 'rebase', '--abort');
+  }
+  if (p.status !== 0) die(`The skill is ${commit === 'nothing new to commit' ? 'committed' : `in ${commit}`}, not pushed (${gitError(p)}): push it, then run this again.`);
+
+  // The job: no schedule, started by Sentry's webhook; its record names the token's variable.
+  await makeJob();
+  const entry = await entryOf(job);
+  const record = await saveRecord(project, `Job "${job.title}" ${created ? 'created' : 'recorded'}: started by Sentry's alerts through a webhook, needs ${conf.tokenVar}`, (jobs) => {
+    const had = jobs.find((x) => sameJob(x, job))?.secrets || [];
+    return put(job, entry, { secrets: [...new Set([...had, conf.tokenVar])] })(jobs);
+  });
+  const hook = hookState(job);
+  const tok = await tokenState(conf.tokenVar);
+  const shared = others.filter((u) => u.org === conf.org).map((u) => path.basename(u.dir));
+  out({ job, conf, wrote, hook, token: tok, record }, [
+    `${repo}: the fix-sentry-alert skill is on ${branch} (${commit}, pushed${wrote.length ? `, with ${wrote.join(', ')}` : ''}).`,
+    `Job "${job.title}": ${created ? 'created' : 'already there'}, no schedule: Sentry's webhook starts it. ${link(`routines/${job.id}`)}`,
+    record,
+    `Webhook: ${hook.text}.`,
+    `Token: ${tok.text}.`,
+    `Deploy on push: ${deployLine}`,
+    'The first run after this setup loads the new .claude/settings.json only once it has pulled it; `sentry check` makes that run, so later fixes carry no Claude attribution.',
+    '',
+    ...sentrySteps({ conf, job, hook, tok, repo, tokenShared: shared.length ? `also used by ${shared.join(', ')}` : '' }),
+  ].join('\n'));
+}
+
+// The setup's state on this server, then (check) one run of the job with its verdict.
+async function sentryState() {
+  const project = await projectFor(company);
+  const job = await sentryJob(project);
+  if (!job) die(`No Sentry job on ${repoOf(project)} yet: run sentry setup first (sentry.md).`);
+  const dir = cfg.recordedBy ? null : cloneOf(project);
+  const conf = dir ? readJsonFile(path.join(dir, SENTRY_SKILL, 'sentry.json')) : null;
+  const tokenVar = conf?.tokenVar || opts['token-var'] || SENTRY_TOKEN_VAR;
+  const lines = [`Job "${job.title}" on ${repoOf(project)} (${job.status}): ${scheduleText(job)}. ${link(`routines/${job.id}`)}`];
+  if (dir) {
+    const branch = defaultBranch(dir);
+    git(dir, 'fetch', '--quiet', 'origin', branch);
+    const pushed = git(dir, 'ls-tree', '-r', '--name-only', `origin/${branch}`, '--', SENTRY_SKILL).stdout.split('\n').filter(Boolean).map((f) => path.basename(f));
+    const missing = ['SKILL.md', 'sentry.mjs', 'sentry.json'].filter((f) => !pushed.includes(f));
+    lines.push(`Repo: ${missing.length ? `${missing.join(', ')} not on origin/${branch} yet: run sentry setup again` : `the skill is on origin/${branch}`}${conf ? `; Sentry org ${conf.org}, project ${[conf.projects].flat().join(', ')}` : ''}.`);
+  }
+  const hook = hookState(job);
+  const tok = await tokenState(tokenVar);
+  lines.push(`Webhook: ${hook.text}.`, `Token: ${tok.text}.`);
+  return { project, job, conf, tokenVar, hook, tok, lines };
+}
+
+async function sentryCheck() {
+  const st = await sentryState();
+  const { job, tokenVar, tok } = st;
+  const lines = [...st.lines];
+  if (tok.missing || job.status !== 'active') {
+    lines.push(`Not running the job: ${tok.missing ? `${tokenVar} isn't on the Runner yet, so the run would only stop at that (step C of sentry setup's steps)` : `it is ${job.status}; resume it first (resume "${job.title}")`}.`);
+    out(st, lines.join('\n'));
+    return;
+  }
+  if (!opts.json) console.log(`${lines.join('\n')}\nRunning "${job.title}" once and waiting for it...`);
+  const r = await api('POST', `/api/routines/${job.id}/run`, { source: 'manual' });
+  const finished = await waitRun(job, r?.id, Date.now() + 9 * 60e3);
+  const { res } = await showLog(job, { runId: r?.id });
+  const text = `${res.summary || ''}\n${(res.log || []).join('\n')}`;
+  const status = res.task?.status;
+  const verdict = !finished ? `Still running after 9 minutes: read it later with: log "${job.title}"`
+    : status === 'done' ? `Verdict: Sentry accepted ${tokenVar}; the job works. This run also brought the repo's settings to the Runner's checkout, so later fixes carry no Claude attribution.`
+    : /HTTP 401/.test(text) ? `Verdict: Sentry refused ${tokenVar} (401). The secret holds something else than the integration's token, most often its Client Secret: the user copies the token from the integration's Tokens section in Sentry (New Token if masked) and puts it in Paperclip's Company Settings, Secrets, the secret, "Update value". Then: sentry check`
+    : /HTTP 403/.test(text) ? 'Verdict: Sentry refused the token for a project (403): the integration needs Project: Read and Issue & Event: Read & Write.'
+    : /is not set/.test(text) ? `Verdict: the Runner's run didn't get ${tokenVar}: check its binding on the Runner's Harness / Runtime page (step C).`
+    : status === 'blocked' ? `Verdict: the run stopped: ${oneLine(res.summary, 400)}`
+    : `Verdict: the run ended without its task closed (${status || r?.status || '?'}): read its log above.`;
+  console.log(verdict);
+}
+
+function parseDsn(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch { return null; }
+  const parts = u.pathname.split('/').filter(Boolean);
+  const projectId = parts.pop();
+  if (!u.username || !projectId || !/^\d+$/.test(projectId)) return null;
+  return { endpoint: `${u.protocol}//${u.host}${parts.length ? `/${parts.join('/')}` : ''}/api/${projectId}/envelope/`, key: u.username, projectId, host: u.host, raw: String(raw).trim() };
+}
+
+async function sentryTest() {
+  const st = await sentryState();
+  const { project, job, conf, hook } = st;
+  const dsn = parseDsn(opts.dsn);
+  if (!dsn) die(`Give the project's DSN: sentry test --dsn <DSN>.${conf ? ` It's on ${sentryLinks(conf).keys([conf.projects].flat()[0])}` : ' It\'s in Sentry, Project Settings'}, Client Keys (DSN): a public key that only lets an app send events.`);
+  if (hook.missing) die(`${st.lines.join('\n')}\nNot sending: nothing would start the job. Add the webhook trigger first (step A of sentry setup's steps).`);
+  if (job.status !== 'active') die(`"${job.title}" is ${job.status}: resume it first.`);
+  const before = new Set((await jobRuns(job, 20)).map((x) => x.id));
+  const lastCall = hook.delivery?.receivedAt || '';
+  const eventId = crypto.randomUUID().replaceAll('-', '');
+  const now = Date.now();
+  // A new issue each time (its own fingerprint), at error level: Sentry rates it high priority, so the default alert
+  // rule fires. The skill's triage table knows it: a comment, no code.
+  const event = {
+    event_id: eventId,
+    timestamp: now / 1000,
+    platform: 'node',
+    level: 'error',
+    logger: 'scheduled-jobs',
+    ...(opts.environment ? { environment: String(opts.environment) } : {}),
+    fingerprint: ['fix-sentry-alert-test', eventId],
+    exception: { values: [{ type: 'FixSentryAlertTest', value: `Test event sent by the scheduled-jobs skill's "sentry test" at ${when(now)}: nothing is broken. The "${job.title}" job comments on it and changes no code.` }] },
+    tags: { fix_sentry_alert_test: 'yes' },
+    extra: { sentBy: 'jobs.mjs sentry test', job: job.title, repo: repoOf(project) },
+  };
+  const body = `${JSON.stringify({ event_id: eventId, sent_at: new Date(now).toISOString(), dsn: dsn.raw })}\n${JSON.stringify({ type: 'event' })}\n${JSON.stringify(event)}\n`;
+  let res;
+  try {
+    res = await fetch(dsn.endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-sentry-envelope', 'x-sentry-auth': `Sentry sentry_version=7, sentry_key=${dsn.key}, sentry_client=paperclip-cloudcli-sentry-test/1.0` },
+      body,
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) { die(`Sentry at ${dsn.host} did not answer (${e.cause?.code || e.message}).`); }
+  if (!res.ok) die(`Sentry refused the test event (HTTP ${res.status}${res.status === 401 || res.status === 403 ? ': the DSN is wrong or its key is disabled' : res.status === 429 ? ': rate limit or quota reached' : ''}). ${(await res.text()).slice(0, 200)}`);
+  const lines = [...st.lines, `Sentry accepted the test event ${eventId} (project ${dsn.projectId}).${conf ? ` Its issue: ${sentryLinks(conf).testIssues}` : ''}`];
+  if (!opts.json) { console.log(lines.join('\n')); lines.length = 0; }
+  if (!opts.json) console.log('Waiting for Sentry\'s alert to call Paperclip (usually about 20 seconds)...');
+
+  // 1. Sentry's call: a new run of the job, or a call Paperclip refused or took as a setup test.
+  const until = now + 9 * 60e3;
+  let run = null;
+  let note = '';
+  while (!run && !note && Date.now() < Math.min(until, now + 4 * 60e3)) {
+    await new Promise((r) => setTimeout(r, 5000));
+    run = (await jobRuns(job, 20)).find((x) => !before.has(x.id) && (x.source === 'webhook' || !x.source)) || null;
+    if (run) break;
+    const d = hookState(await api('GET', `/api/routines/${job.id}`)).delivery;
+    if (d?.receivedAt && d.receivedAt !== lastCall) {
+      if (d.status === 'rejected') note = 'Paperclip refused Sentry\'s call: the integration\'s Webhook Headers line must be "Authorization: Bearer <the trigger\'s secret key>". If the key is lost, the user replaces it on the trigger ("Edit webhook", "Replace key") and puts the new one in Sentry.';
+      else if (d.test) note = 'Paperclip received Sentry\'s call as a setup test, so the job didn\'t run: the user presses "Finish setup" on the trigger, then run sentry test again.';
+    }
+  }
+  if (!run) {
+    lines.push(note || 'Sentry has not called Paperclip in 4 minutes. Check, in this order: the alert rule has the integration\'s action (step D) and the event matched it (the issue\'s page in Sentry shows the alert); the integration\'s Alert Action is on and its Webhook URL is the trigger\'s (step B). Then run sentry test again.');
+    out({ eventId }, lines.join('\n'));
+    return;
+  }
+  lines.push(`Sentry's alert started run ${String(run.id).slice(0, 8)} at ${when(run.triggeredAt || run.createdAt)} (${run.status}).`);
+  if (/skip|coalesc/i.test(run.status || '')) {
+    lines.push('That run was skipped: another run of the job was still working. It looks at Sentry again before it closes, so it picks the test event up; read it with: log "' + job.title + '"');
+    out({ eventId, run }, lines.join('\n'));
+    return;
+  }
+  if (!opts.json) { console.log(lines.join('\n')); lines.length = 0; console.log('Waiting for the Runner to handle it...'); }
+  // 2. The Runner's run: it should comment on the test issue and close its task.
+  const finished = await waitRun(job, run.id, until);
+  const { res: got } = await showLog(job, { runId: run.id });
+  const text = `${got.summary || ''}\n${(got.log || []).join('\n')}`;
+  const status = got.task?.status;
+  console.log(!finished ? `Still running after 9 minutes: read it later with: log "${job.title}"`
+    : status === 'done' && /test|FixSentryAlertTest/i.test(text) ? 'Verdict: it works end to end: Sentry alerted, the webhook started the job, and the Runner commented on the test issue and closed its task. The user can resolve or delete the test issue in Sentry.'
+    : status === 'done' ? 'Verdict: the run finished, but its summary doesn\'t mention the test event; check the test issue in Sentry for the job\'s comment.'
+    : /HTTP 401/.test(text) ? `Verdict: the webhook works, but Sentry refused the token: see sentry check's 401 advice (the integration's token, not its Client Secret, in Company Settings, Secrets, "Update value").`
+    : `Verdict: the webhook works; the run ended ${status || '?'}: ${oneLine(got.summary, 400)}`);
 }
 
 const projectById = async (id) => (id ? (await projects(company, true)).find((p) => p.id === id) || null : null);
@@ -636,6 +1111,9 @@ switch (cmd) {
       for (const [i, j] of made.entries()) {
         const lacking = await missingSecrets(j, todo[i].e.secrets);
         if (lacking) lines.push(lacking);
+        // A webhook trigger can't be recreated with its old address and secret, and its secret is shown only to the
+        // user: they add it again and give the sender the new pair.
+        if (todo[i].e.webhook) lines.push(`"${j.title}" was started by another app's webhook: the user adds the trigger again on its page${link('') ? ` (${link(`routines/${j.id}`)})` : ''}: "When another app sends a webhook", "Another app or script", then gives the sender its new URL and secret, which Paperclip shows only then.${/fix-sentry-alert/.test(j.description || '') ? ' For Sentry: the integration\'s Webhook URL and its "Authorization: Bearer <secret>" header (sentry.md in the scheduled-jobs skill), then run: sentry check' : ''}`);
       }
       lines.push(await saveRecord(p, `Jobs recreated in Paperclip: ${made.map((j) => `"${j.title}"`).join(', ')}`, (jobs) => made.reduce((next, j, i) => put(j, entries[i])(next), jobs)));
     }
@@ -725,21 +1203,11 @@ switch (cmd) {
       out(r, `Started "${job.title}": run ${String(r?.id || '').slice(0, 8)} ${r?.status || ''}. Read it with: log "${job.title}"`);
       break;
     }
-    // Finished: its task is done, blocked or cancelled and no agent run on it is still queued or running (Paperclip
-    // may start a follow-up run to close a task), or the run never got a task (skipped, failed).
     if (!opts.json) console.log(`Started "${job.title}", waiting for it to finish...`);
-    const until = Date.now() + 9 * 60e3; // under the 10 minutes a Claude Code command may take
-    let finished = false;
-    while (!finished && Date.now() < until) {
-      await new Promise((res) => setTimeout(res, 10000));
-      const run = (await jobRuns(job, 20)).find((x) => x.id === r?.id);
-      if (!run?.linkedIssueId) { finished = !!run && /skip|fail|error|cancel/i.test(run.status || ''); continue; }
-      const task = await api('GET', `/api/issues/${run.linkedIssueId}`);
-      const beats = arr(await api('GET', `/api/issues/${run.linkedIssueId}/runs`));
-      finished = ['done', 'blocked', 'cancelled'].includes(task.status) && !beats.some((b) => ['queued', 'running'].includes(b.status));
-    }
+    // Under the 10 minutes a Claude Code command may take.
+    const finished = await waitRun(job, r?.id, Date.now() + 9 * 60e3);
     if (!finished && !opts.json) console.log(`Still running after 9 minutes; the log so far (read the rest later with: log "${job.title}"):`);
-    await showLog(job);
+    await showLog(job, { runId: r?.id });
     break;
   }
   case 'runs': {
@@ -750,6 +1218,14 @@ switch (cmd) {
   }
   case 'log': {
     await showLog(await findJob(company, args[0]));
+    break;
+  }
+  case 'sentry': {
+    const sub = args[0];
+    if (sub === 'setup') await sentrySetup();
+    else if (sub === 'check') await sentryCheck();
+    else if (sub === 'test') await sentryTest();
+    else die('Usage: sentry setup --org <slug> --project <slug> [--token-var NAME] [--sentry-url URL] [--repo <name>] [--refresh] | sentry check [--repo <name>] | sentry test --dsn <DSN> [--environment <env>] [--repo <name>]. sentry.md in this skill says how to use them.');
     break;
   }
   case 'connectors': {
