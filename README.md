@@ -17,6 +17,7 @@ Claude on a schedule, with every run on record. Connect a GitHub repo and tell C
 - **Your own Claude subscription.** Pro or Max signs in through Claude Code's official sign-in, and the token stays on your server. Codex on your ChatGPT plan is optional.
 - **Easy to start.** An email and a password to deploy, then one setup page to connect Claude and GitHub, add repos, and, if you like, put both apps on your own domains.
 - **Reachable from your computer too.** Claude Code or Codex on your laptop can list, create and change your jobs through Paperclip's MCP server.
+- **Sentry alerts that open fixes.** Ask Claude to handle a repo's Sentry alerts: each alert starts a job that opens a pull request for what is code and comments on the Sentry issue for what isn't. Claude sets up the repo, and gives you the few Paperclip and Sentry steps to do yourself, so no key passes through the chat.
 
 ## What runs on your server
 

@@ -2,6 +2,13 @@
 
 Each entry is an update Railway offers to existing deployments of the template. Updates are opt-in: nothing changes until you apply one, and your data is kept (see the README).
 
+## 2026-11-26
+
+- Sentry alerts that open fix pull requests. Ask Claude in CloudCLI, from a repo, to handle its Sentry alerts. Each alert then starts a job (a webhook, no schedule). The job reads the project's open Sentry issues and opens a pull request for each code fix; it never pushes your main branch. It comments on each issue with the pull request or what you need to do, and it handles alerts that arrived while it was busy too. Claude writes the repo's `fix-sentry-alert` skill and creates the job. It gives you, with links, the steps only you do: the webhook in Paperclip, the Sentry integration and its token, and the alert rule's action. No key or secret passes through the chat. Then the jobs script's new `sentry check` runs the job once to confirm Sentry accepts the token. `sentry test` sends a labelled test event and follows it to the job's comment. On a real setup the job started about 20 seconds after the alert; a run cost about $0.06 with nothing to fix and $0.21 with a fix. The same works from your computer through Paperclip's MCP server. The manual's new page "Sentry alerts that open fixes" has the details.
+- The jobs record notes when a job is started by another app's webhook (`"webhook": true` in `.claude/jobs.json`), and `list` shows "on webhook". After a `restore` on a new server, Claude tells you to add the webhook again and give the sending app its new address and secret, which only you see. A job that already has a webhook gets the line in its repo's record within 5 minutes of the update: one commit to `.claude/jobs.json`.
+- The Runner now passes on, word for word, a skill's own message about where you fix a missing or refused key. Before, it could send you to the setup page instead. It also closes its tasks with one direct call instead of first looking for a tool it doesn't have, which saves a little of each run.
+- Paperclip's start shows a page saying what to change when its service has less than 750 MB of memory, as on Railway's Free plan, instead of restarting in a loop until the deploy fails.
+
 ## 2026-11-14 (4)
 
 - Your password no longer has to stay in Railway. Both apps need `ADMIN_PASSWORD` only at their first start, to create your account, and keep just a hash of it. Once setup is done, you can delete it from the Paperclip service's variables, or seal it there (Railway then hides its value for good), and sign in as before. To change your password later, set `ADMIN_PASSWORD` again and redeploy Paperclip, then CloudCLI, as before. The setup page says so once setup is finished.

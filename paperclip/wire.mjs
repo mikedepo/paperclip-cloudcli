@@ -53,7 +53,8 @@ const SCHEDULER_ABOUT = [
   'Something to do once ("say hi", "do X now") is not a job: give it to the Runner agent as a task with the request as its description. No skill, no push, no schedule.',
   'Commands: repos | list | create "<title>" --prompt "Run the <name> skill." --cron "<min hour dom mon dow>" --tz <IANA zone> --repo owner/name [--paused] [--agent Codex] | update "<job>" [--title, --prompt, --cron, --tz, --repo, --agent] | pause, resume or archive "<job>" | run "<job>" | runs "<job>" | log "<job>".',
   'Rules: one job runs one skill, .claude/skills/<name>/SKILL.md in a connected repo, pushed before the job runs. The prompt is "Run the <name> skill." plus at most one line of arguments. The skill ends by marking its task done with a one-line summary, or blocked with the reason. After creating or changing a job, test it with run, then read log. Jobs never overlap, skip runs missed while the server was down, and are recorded in their repo\'s .claude/jobs.json by the server.',
-  `Guide: ${MANUAL}/connect/mcp/`,
+  'Sentry alerts that open fix pull requests on a repo: `sentry setup --repo owner/name --org <Sentry org slug> --project <project slug>` creates the job and prints what you write in the repo and the steps only the user does (no secret ever goes through you or a task: the user types them from Paperclip into Sentry and back). Then `sentry check --repo owner/name` (one run, the token\'s verdict) and `sentry test --repo owner/name --dsn <DSN>` (a test event, followed to the Runner\'s comment).',
+  `Guide: ${MANUAL}/connect/mcp/ (Sentry: ${MANUAL}/using/sentry/)`,
 ].join('\n');
 const MCP_PATH = '/mcp/paperclip'; // Paperclip's MCP endpoint (PUBLIC_MCP_PATH); its setup page is /mcp/setup
 const base = `http://127.0.0.1:${process.env.PORT || 3100}`;

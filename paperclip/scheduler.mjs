@@ -1,7 +1,7 @@
 // AvgSoft's Paperclip + CloudCLI template: the command of Paperclip's "Scheduler" agent (the process adapter: no AI,
 // no cost). Paperclip's MCP server has no tools for routines, so an assistant on someone's own computer (or a person in
 // the dashboard) manages the scheduled jobs by giving the Scheduler a task. Each line of the task's description that
-// starts with a command (list, create, update, pause, resume, archive, run, runs, log) is run with the scheduled-jobs
+// starts with a command (list, create, update, pause, resume, archive, run, runs, log, sentry) is run with the scheduled-jobs
 // script, the same one Claude uses in CloudCLI, so jobs get the same rules; the output is posted as one comment and the
 // task is closed, or marked blocked when a command failed. The task is read and closed with the run's own key; the
 // script uses the board API key Paperclip's wiring stored for it (SCHEDULED_JOBS_CONFIG). CloudCLI's watch then
@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 
 const JOBS = path.join(path.dirname(new URL(import.meta.url).pathname), 'scheduled-jobs', 'jobs.mjs');
-const COMMANDS = ['repos', 'list', 'create', 'update', 'pause', 'resume', 'archive', 'run', 'runs', 'log'];
+const COMMANDS = ['repos', 'list', 'create', 'update', 'pause', 'resume', 'archive', 'run', 'runs', 'log', 'sentry'];
 const HEADING = '**Scheduler**';
 const API = (process.env.PAPERCLIP_API_URL || `http://127.0.0.1:${process.env.PORT || 3100}`).replace(/\/+$/, '').replace(/\/api$/, '');
 const KEY = process.env.PAPERCLIP_API_KEY || '';
